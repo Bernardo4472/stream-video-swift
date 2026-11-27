@@ -30,9 +30,20 @@ public struct ParticipantsGridLayout<Factory: ViewFactory>: View {
         self.call = call
     }
     
+    /// Catalyst: a Mac window has no device orientation (the adapter always reads portrait), so the layout follows
+    /// the frame's shape. Portrait on a wide window gave 4-5 people two columns of 1:2 tiles taller than the window,
+    /// cutting the bottom row off. The capture path still reads the adapter, so the camera's rotation is unchanged.
+    private var usesPortraitLayout: Bool {
+        #if targetEnvironment(macCatalyst)
+        return availableFrame.height > availableFrame.width
+        #else
+        return orientationAdapter.orientation.isPortrait
+        #endif
+    }
+
     public var body: some View {
         ZStack {
-            if orientationAdapter.orientation.isPortrait {
+            if usesPortraitLayout {
                 VideoParticipantsViewPortrait(
                     viewFactory: viewFactory,
                     call: call,
