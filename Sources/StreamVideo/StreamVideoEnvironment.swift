@@ -65,7 +65,10 @@ extension StreamVideo {
                     // No background task scheduler exists for app extensions.
                     return nil
                 } else {
-                    #if os(iOS)
+                    // Mac Catalyst counts as os(iOS) but runs like macOS: the app keeps running when
+                    // inactive. A background task there buys nothing and holds Quit for ~35 s, because
+                    // Catalyst moves the app to the background first and waits for open tasks.
+                    #if os(iOS) && !targetEnvironment(macCatalyst)
                     return IOSBackgroundTaskScheduler()
                     #else
                     // No need for background schedulers on macOS, app continues running when inactive.
