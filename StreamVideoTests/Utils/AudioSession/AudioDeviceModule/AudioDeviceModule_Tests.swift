@@ -234,20 +234,16 @@ final class AudioDeviceModule_Tests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func test_willEnableEngine_emitsEventAndUpdatesState() async {
+    func test_willEnableEngine_updatesStateWithoutPublishingEngine() async {
         makeSubject()
         let engine = AVAudioEngine()
-        let expectedEvent = AudioDeviceModule.Event.willEnableAudioEngine(
+        let engineEvent = AudioDeviceModule.Event.willEnableAudioEngine(
             engine,
             isPlayoutEnabled: true,
             isRecordingEnabled: false
         )
 
-        await expectEvent(
-            expectedEvent,
-            isPlayoutEnabled: true,
-            isRecordingEnabled: false
-        ) {
+        await expectNoEvent(engineEvent) {
             _ = subject.audioDeviceModule(
                 $0,
                 willEnableEngine: engine,
@@ -260,16 +256,48 @@ final class AudioDeviceModule_Tests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(subject.isRecording)
     }
 
-    func test_willReleaseEngine_emitsEventAndUninstallsTap() async {
+    func test_willReleaseEngine_uninstallsTapWithoutPublishingEngine() async {
         makeSubject()
         let engine = AVAudioEngine()
 
-        await expectEvent(.willReleaseAudioEngine(engine)) {
+        await expectNoEvent(.willReleaseAudioEngine(engine)) {
             _ = subject.audioDeviceModule($0, willReleaseEngine: engine)
         }
 
         XCTAssertEqual(audioEngineNodeAdapter.timesCalled(.uninstall), 1)
         XCTAssertEqual(audioEngineNodeAdapter.recordedInputPayload(Int.self, for: .uninstall)?.first, 0)
+    }
+
+    /// Mac + AirPods, 2026-12-01: WebRTC's worker thread created a new voice-processing engine while an
+    /// OperationQueue thread disposed the old one, released late by a queued `.willReleaseAudioEngine` event.
+    /// Both waited on Apple's AudioDSP lock forever, so the call stuck on "Joining" and the app froze.
+    /// The engine must be gone the moment WebRTC releases it, even while subscribers are busy.
+    func test_willReleaseEngine_whileSubscriberIsBusy_releasesEngineAtOnce() {
+        makeSubject()
+        let busySubscriberQueue = OperationQueue()
+        busySubscriberQueue.maxConcurrentOperationCount = 1
+        busySubscriberQueue.isSuspended = true
+        subject.publisher
+            .receive(on: busySubscriberQueue)
+            .sink { _ in }
+            .store(in: &cancellables)
+
+        weak var releasedEngine: AVAudioEngine?
+        autoreleasepool {
+            let engine = AVAudioEngine()
+            releasedEngine = engine
+            _ = subject.audioDeviceModule(.init(), didCreateEngine: engine)
+            _ = subject.audioDeviceModule(
+                .init(),
+                willEnableEngine: engine,
+                isPlayoutEnabled: true,
+                isRecordingEnabled: true
+            )
+            _ = subject.audioDeviceModule(.init(), willReleaseEngine: engine)
+        }
+
+        XCTAssertNil(releasedEngine, "a queued event kept the released engine alive")
+        busySubscriberQueue.isSuspended = false
     }
 
     func test_configureInputFromSource_installsTap() {
@@ -300,7 +328,7 @@ final class AudioDeviceModule_Tests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(payload?.1, 1024)
     }
 
-    func test_configureInputFromSource_emitsEvent() async {
+    func test_configureInputFromSource_doesNotPublishEngine() async {
         makeSubject()
         let engine = AVAudioEngine()
         let sourceNode = AVAudioPlayerNode()
@@ -318,7 +346,7 @@ final class AudioDeviceModule_Tests: XCTestCase, @unchecked Sendable {
             format: format
         )
 
-        await expectEvent(expectedEvent) {
+        await expectNoEvent(expectedEvent) {
             _ = subject.audioDeviceModule(
                 $0,
                 engine: engine,
@@ -330,7 +358,7 @@ final class AudioDeviceModule_Tests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func test_configureOutputFromSource_emitsEvent() async {
+    func test_configureOutputFromSource_doesNotPublishEngine() async {
         makeSubject()
         let engine = AVAudioEngine()
         let sourceNode = AVAudioPlayerNode()
@@ -348,7 +376,7 @@ final class AudioDeviceModule_Tests: XCTestCase, @unchecked Sendable {
             format: format
         )
 
-        await expectEvent(expectedEvent) {
+        await expectNoEvent(expectedEvent) {
             _ = subject.audioDeviceModule(
                 $0,
                 engine: engine,
@@ -442,6 +470,30 @@ final class AudioDeviceModule_Tests: XCTestCase, @unchecked Sendable {
 
         operation(.init())
         await safeFulfillment(of: expectations, file: file, line: line)
+        cancellables.removeAll()
+    }
+
+    /// Engine events must stay off `publisher` (see `AudioDeviceModule.Event.holdsAudioEngine`).
+    private func expectNoEvent(
+        _ unexpectedEvent: AudioDeviceModule.Event,
+        operation: (RTCAudioDeviceModule) -> Void,
+        file: StaticString = #file,
+        line: UInt = #line
+    ) async {
+        guard subject != nil else {
+            XCTFail("Subject not initialized", file: file, line: line)
+            return
+        }
+
+        let noEventExpectation = expectation(description: "No \(unexpectedEvent)")
+        noEventExpectation.isInverted = true
+        subject.publisher
+            .filter { $0 == unexpectedEvent }
+            .sink { _ in noEventExpectation.fulfill() }
+            .store(in: &cancellables)
+
+        operation(.init())
+        await fulfillment(of: [noEventExpectation], timeout: 0.5)
         cancellables.removeAll()
     }
 }

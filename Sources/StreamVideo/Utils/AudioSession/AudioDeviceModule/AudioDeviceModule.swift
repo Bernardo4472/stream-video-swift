@@ -94,6 +94,30 @@ final class AudioDeviceModule: NSObject, RTCAudioDeviceModuleDelegate, Encodable
                 return ".didUpdateAudioProcessingState(voiceProcessingEnabled:\(voiceProcessingEnabled), voiceProcessingBypassed:\(voiceProcessingBypassed), voiceProcessingAGCEnabled:\(voiceProcessingAGCEnabled), stereoPlayoutEnabled:\(stereoPlayoutEnabled))"
             }
         }
+
+        /// True for events that hold a strong reference to an `AVAudioEngine`.
+        ///
+        /// These never travel on `publisher`. A queued copy keeps the engine alive after WebRTC lets go, so the last
+        /// release (and the voice-processing unit's dispose) happens later on another thread. On a Mac with AirPods
+        /// that dispose raced WebRTC creating the next engine on its worker thread; both waited on Apple's AudioDSP
+        /// lock forever, the call never left "Joining" and the app froze on the next video render (2026-12-01).
+        var holdsAudioEngine: Bool {
+            switch self {
+            case .didCreateAudioEngine,
+                 .willEnableAudioEngine,
+                 .willStartAudioEngine,
+                 .didStopAudioEngine,
+                 .didDisableAudioEngine,
+                 .willReleaseAudioEngine,
+                 .configureInputFromSource,
+                 .configureOutputFromSource:
+                return true
+            case .speechActivityStarted,
+                 .speechActivityEnded,
+                 .didUpdateAudioProcessingState:
+                return false
+            }
+        }
     }
 
     private struct AudioBufferInjectionPreState {
@@ -222,7 +246,9 @@ final class AudioDeviceModule: NSObject, RTCAudioDeviceModuleDelegate, Encodable
         let subject = PassthroughSubject<Event, Never>()
         self.subject = subject
         self.dispatchQueue = dispatchQueue
+        // Engine events stay on WebRTC's thread (the debug log below still sees them); see `holdsAudioEngine`.
         self.publisher = subject
+            .filter { !$0.holdsAudioEngine }
             .receive(on: dispatchQueue)
             .eraseToAnyPublisher()
         super.init()
